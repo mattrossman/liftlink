@@ -182,6 +182,12 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                let url = value as? URL, let scheme = url.scheme, !scheme.isEmpty {
                 return url.absoluteString
             }
+            // Chromium exposes descriptions from aria-describedby as archived AXCustomContent.
+            if (role as? String) == kAXButtonRole,
+               AXUIElementCopyAttributeValue(element, "AXCustomContent" as CFString, &value) == .success,
+               let archive = value as? Data, let url = fileLink(fromCustomContent: archive) {
+                return url
+            }
             if (role as? String) == "AXStaticText",
                AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
                let text = value as? String, let url = standaloneLink(text) {
@@ -302,7 +308,13 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         if toastWindows.isEmpty { toastShownAt = .now() }
         let label = NSTextField(labelWithString: message)
         label.font = .systemFont(ofSize: 14, weight: .medium)
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 56), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let detailLabel = NSTextField(labelWithString: detail)
+        detailLabel.font = .systemFont(ofSize: 12)
+        let bounds = screen.visibleFrame
+        let width = detail.hasPrefix("/")
+            ? min(max(300, ceil(detailLabel.intrinsicContentSize.width) + 60), 560, bounds.width - 48)
+            : 300
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 56), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -318,8 +330,6 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         view.layer?.masksToBounds = true
         let icon = NSImageView()
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
-        let detailLabel = NSTextField(labelWithString: "")
-        detailLabel.font = .systemFont(ofSize: 12)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.lineBreakMode = .byTruncatingMiddle
         detailLabel.maximumNumberOfLines = 1
@@ -347,10 +357,8 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         panel.contentView = view
         toastWindows.append(panel)
         label.stringValue = message
-        detailLabel.stringValue = detail
         icon.image = NSImage(systemSymbolName: success ? "checkmark.circle.fill" : "xmark.circle.fill", accessibilityDescription: success ? "Success" : "Failure")
         icon.contentTintColor = success ? .systemGreen : .systemRed
-        let bounds = screen.visibleFrame
         let maxVisible = max(1, Int((bounds.height - 48) / 64))
         while toastWindows.count > maxVisible { toastWindows.removeFirst().orderOut(nil) }
         for (index, window) in toastWindows.enumerated() {
