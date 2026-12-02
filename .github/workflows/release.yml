@@ -55,10 +55,9 @@ jobs:
           test "$binary_minimum" = "$minimum_version"
           ditto -c -k --norsrc --keepParent build/LiftLink.app LiftLink.zip
           unzip -t LiftLink.zip
-          mkdir build/dmg
-          cp -R build/LiftLink.app build/dmg/
-          ln -s /Applications build/dmg/Applications
-          hdiutil create -volname LiftLink -srcfolder build/dmg -format UDZO LiftLink.dmg
+          python3 -m venv build/dmg-tools
+          build/dmg-tools/bin/python -m pip install dmgbuild==1.6.7
+          build/dmg-tools/bin/dmgbuild -s scripts/dmg-settings.py LiftLink LiftLink.dmg
           hdiutil verify LiftLink.dmg
 
       - name: Publish pre-release

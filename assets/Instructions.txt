@@ -1,0 +1,15 @@
+Install LiftLink
+
+1. Drag LiftLink onto Applications, then open LiftLink from Applications.
+
+2. If macOS can't verify LiftLink, open System Settings > Privacy &
+   Security and scroll down to Security. Click Open Anyway if you
+   trust this download, then confirm when prompted.
+
+3. When LiftLink asks for Accessibility access, click Open Accessibility
+   Settings and grant LiftLink access. You can copy links right away.
+   If you dismissed the prompt, use Open Accessibility Settings from
+   the LiftLink icon in the menu bar.
+
+Try it on a link in your browser. Hold Control + Option and click the
+link. A "Link copied" toast confirms it. Paste the address anywhere.
