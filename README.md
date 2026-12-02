@@ -1,22 +1,25 @@
 # LiftLink
 
-Copy a link with a click.
+Copying a link should be as easy as opening one.
 
-When you're gathering context for an agent or sharing sources with someone, copying links shouldn't slow you down.
+I built LiftLink to copy links with a single shortcut across apps and effortlessly assemble context for humans and agents.
 
-LiftLink is a small Mac app that lets you hold **Control + Option** and click a link to copy its address. Keep holding the shortcut and click more links to copy them together, one per line. Release the shortcut to start a new chain. A toast confirms what you copied, and the menu bar lets you change the shortcut and sound.
+**[Download a preview](https://github.com/mattrossman/liftlink/releases)** · macOS 13+ on Apple Silicon
 
-<img src="assets/link-copied-toast.png" width="318" alt="LiftLink toast confirming a copied link" />
+## Copy links
+
+Hold **Control + Option** and click a link. A toast shows what you copied.
+
+<img src="assets/link-copied-toast.png" width="318" alt="LiftLink toast confirming a copied GitHub link" />
+
+Keep holding **Control + Option** while you click more links. When you paste, you'll get one URL per line. Release the shortcut to start a new set. If LiftLink can't find a link, it says so and leaves your clipboard as it was.
+
+You can change the shortcut and sound from the menu bar.
 
 ## Getting started
 
-LiftLink is in early development and requires macOS 13 or later on Apple Silicon.
+1. Open the downloaded DMG and drag LiftLink to **Applications**.
+2. Open LiftLink from **Applications**. If macOS can't verify the preview, go to **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** if you trust the download. [Apple's first-launch instructions](https://support.apple.com/102445)
+3. When LiftLink asks for Accessibility access, click **Open Accessibility Settings** and grant LiftLink access. You can start copying links as soon as access is enabled. You may need to grant it again after an update.
 
-1. Download a [pre-release](https://github.com/mattrossman/liftlink/releases). Open the DMG and drag LiftLink to Applications. If the release only has a ZIP, unzip it and move LiftLink to Applications.
-2. Open LiftLink from Applications. If macOS blocks it because it can't verify the app, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**. Confirm the prompt. Only do this if you trust the download. See [Apple's guide to opening apps safely](https://support.apple.com/102445).
-
-LiftLink needs Accessibility access to copy links from other apps. When prompted, enable it in **System Settings → Privacy & Security → Accessibility**, then reopen LiftLink. You may need to allow access again after updating a preview.
-
-If LiftLink can't copy a link, it'll let you know and leave your clipboard as it was.
-
-To build LiftLink from source, see [CONTRIBUTING.md](CONTRIBUTING.md).
+To build from source, see [CONTRIBUTING.md](CONTRIBUTING.md).
