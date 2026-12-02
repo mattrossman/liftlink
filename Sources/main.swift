@@ -91,16 +91,43 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         menu.addItem(shortcutItem!)
         updateShortcutTitle()
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(withTitle: "Open Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit LiftLink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         status.menu = menu
 
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(options) else {
+        guard AXIsProcessTrusted() else {
             status.button?.title = "  Accessibility required"
-            menu.insertItem(NSMenuItem(title: "Enable Accessibility, then restart LiftLink", action: nil, keyEquivalent: ""), at: 0)
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                guard AXIsProcessTrusted() else { return }
+                timer.invalidate()
+                self.startClickMonitor()
+            }
+            timer.tolerance = 0.1
+            RunLoop.main.add(timer, forMode: .common)
+            promptForAccessibility()
             return
         }
+        startClickMonitor()
+    }
+
+    private func promptForAccessibility() {
+        let alert = NSAlert()
+        alert.messageText = "Enable Accessibility for LiftLink"
+        alert.informativeText = "LiftLink needs permission to detect your copy shortcut in other apps. You can grant access in System Settings."
+        alert.addButton(withTitle: "Open Accessibility Settings")
+        alert.addButton(withTitle: "Not Now")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            openAccessibilitySettings()
+        }
+    }
+
+    private func startClickMonitor() {
         let mask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: CGEventMask(mask), callback: { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
@@ -108,9 +135,10 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
         guard let tap else {
             status.button?.title = "  Click monitor unavailable"
-            menu.insertItem(NSMenuItem(title: "Quit and reopen LiftLink", action: nil, keyEquivalent: ""), at: 0)
+            status.menu?.insertItem(NSMenuItem(title: "Quit and reopen LiftLink", action: nil, keyEquivalent: ""), at: 0)
             return
         }
+        status.button?.title = ""
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
     }
@@ -204,6 +232,12 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private func updateShortcutTitle() {
         shortcutItem?.title = shortcutLabel(modifiers) + " + Click to copy"
         shortcutButton?.title = shortcutLabel(modifiers)
+    }
+
+    @objc private func openAccessibilitySettings() {
+        // Keep the legacy URL for macOS 13 and later.
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+        NSWorkspace.shared.open(url)
     }
 
     @objc private func openSettings() {
