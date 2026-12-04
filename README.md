@@ -12,7 +12,9 @@ Hold **Control + Option** and click a link. A toast shows what you copied.
 
 <img src="assets/link-copied-toast.png" width="318" alt="LiftLink toast confirming a copied GitHub link" />
 
-Keep holding **Control + Option** while you click more links. When you paste, you'll get one URL per line. Release the shortcut to start a new set. If LiftLink can't find a link, it says so and leaves your clipboard as it was.
+Keep holding **Control + Option** while you click more links. When you paste, you'll get one URL per line. Release the shortcut to start a new set.
+
+If LiftLink can't find a link, it tells you. For some link chips, LiftLink briefly opens the app's menu to copy the destination. If it can't verify what the app copied, the toast tells you the clipboard may have changed.
 
 You can change the shortcut and sound from the menu bar.
 

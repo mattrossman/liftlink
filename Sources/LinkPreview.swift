@@ -22,6 +22,44 @@ func standaloneLink(_ text: String) -> String? {
     return url.absoluteString
 }
 
+func truncatedWebLinkPrefix(_ text: String) -> String? {
+    let suffixLength: Int
+    if text.hasSuffix("…") {
+        suffixLength = 1
+    } else if text.hasSuffix("...") {
+        suffixLength = 3
+    } else {
+        return nil
+    }
+    let prefix = String(text.dropLast(suffixLength))
+    let explicitAddress = webLinkAddress(prefix)
+    let address = explicitAddress ?? prefix[...]
+    guard address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          let host = URLComponents(string: "https://" + address)?.host, !host.isEmpty,
+          explicitAddress != nil || host.contains(".") else { return nil }
+    return prefix
+}
+
+func copiedWebLink(_ text: String, matching prefix: String) -> String? {
+    let expectedAddress = webLinkAddress(prefix)
+    guard let address = webLinkAddress(text),
+          text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          let host = URLComponents(string: text)?.host, !host.isEmpty,
+          address.hasPrefix(expectedAddress ?? prefix[...]) else { return nil }
+    if let expectedAddress,
+       text[..<address.startIndex].lowercased() != prefix[..<expectedAddress.startIndex].lowercased() {
+        return nil
+    }
+    return text
+}
+
+private func webLinkAddress(_ text: String) -> Substring? {
+    let lowercase = text.lowercased()
+    if lowercase.hasPrefix("https://") { return text.dropFirst(8) }
+    if lowercase.hasPrefix("http://") { return text.dropFirst(7) }
+    return nil
+}
+
 func destinationLabel(_ value: String) -> String {
     guard let url = URLComponents(string: value) else { return "Link" }
     if url.scheme?.lowercased() == "file", url.host?.isEmpty != false, !url.path.isEmpty {

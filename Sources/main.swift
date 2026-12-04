@@ -60,6 +60,16 @@ final class ShortcutRecorder: NSButton {
 }
 
 final class LiftLink: NSObject, NSApplicationDelegate {
+    private enum LinkTarget {
+        case url(String)
+        case contextMenu(AXUIElement, prefix: String)
+    }
+
+    private enum LinkResult {
+        case url(String, clipboardChangeCount: Int? = nil)
+        case noLink(clipboardUnchanged: Bool = true)
+    }
+
     private var status: NSStatusItem!
     private var tap: CFMachPort?
     private var swallowedDown = false
@@ -166,28 +176,46 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         let point = event.location
         let clickChainID = chainID
         linkQueue.async { [weak self] in
-            var url = Self.link(at: point)
-            for _ in 0..<3 where url == nil {
+            var target = Self.linkTarget(at: point)
+            for _ in 0..<3 where target == nil {
                 Thread.sleep(forTimeInterval: 0.1)
-                url = Self.link(at: point)
+                target = Self.linkTarget(at: point)
             }
-            DispatchQueue.main.async {
+            let result: LinkResult
+            switch target {
+            case .url(let destination):
+                result = .url(destination)
+            case .contextMenu(let element, let prefix):
+                result = Self.copyLinkFromContextMenu(of: element, prefix: prefix)
+            case nil:
+                result = .noLink()
+            }
+            // Publish this click before the next menu action reads the clipboard.
+            DispatchQueue.main.sync {
                 guard let self else { return }
-                if let url {
+                let clipboard = NSPasteboard.general
+                if case .url(let url, let changeCount) = result,
+                   changeCount == nil || changeCount == clipboard.changeCount {
                     if self.copiedChainID != clickChainID {
                         self.copiedChainID = clickChainID
                         self.copiedLinks = []
                     }
                     self.copiedLinks.append(url)
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(self.copiedLinks.joined(separator: "\n"), forType: .string)
+                    clipboard.clearContents()
+                    clipboard.setString(self.copiedLinks.joined(separator: "\n"), forType: .string)
                     let message = self.copiedLinks.count == 1 ? "Link copied" : "\(self.copiedLinks.count) links copied"
                     self.show(message)
                     self.showToast("Link copied", success: true, detail: destinationLabel(url), chainID: clickChainID)
                     self.playSound()
                 } else {
                     self.show("No link found")
-                    self.showToast("No link found", success: false, detail: "Clipboard unchanged", chainID: clickChainID)
+                    let detail: String
+                    if case .noLink(clipboardUnchanged: true) = result {
+                        detail = "Clipboard unchanged"
+                    } else {
+                        detail = "Clipboard may have changed"
+                    }
+                    self.showToast("No link found", success: false, detail: detail, chainID: clickChainID)
                     NSSound.beep()
                 }
             }
@@ -195,38 +223,92 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private static func link(at point: CGPoint) -> String? {
+    private static func linkTarget(at point: CGPoint) -> LinkTarget? {
         let system = AXUIElementCreateSystemWide()
         var found: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success else { return nil }
         var current = found
+        var menuTarget: LinkTarget?
         for _ in 0..<5 {
             guard let element = current else { break }
-            var role: CFTypeRef?
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
-               (role as? String) == "AXLink",
-               AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) == .success,
-               let url = value as? URL, let scheme = url.scheme, !scheme.isEmpty {
-                return url.absoluteString
+            let role = attribute(kAXRoleAttribute, of: element) as? String
+            if role == "AXLink",
+               let url = attribute(kAXURLAttribute, of: element) as? URL,
+               let scheme = url.scheme, !scheme.isEmpty {
+                return .url(url.absoluteString)
             }
             // Chromium exposes descriptions from aria-describedby as archived AXCustomContent.
-            if (role as? String) == kAXButtonRole,
-               AXUIElementCopyAttributeValue(element, "AXCustomContent" as CFString, &value) == .success,
-               let archive = value as? Data, let url = fileLink(fromCustomContent: archive) {
-                return url
+            if role == kAXButtonRole,
+               let archive = attribute("AXCustomContent", of: element) as? Data,
+               let url = fileLink(fromCustomContent: archive) {
+                return .url(url)
             }
-            if (role as? String) == "AXStaticText",
-               AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
-               let text = value as? String, let url = standaloneLink(text) {
-                return url
+            if role == kAXStaticTextRole, let text = attribute(kAXValueAttribute, of: element) as? String {
+                if let prefix = truncatedWebLinkPrefix(text) {
+                    if menuTarget == nil { menuTarget = .contextMenu(element, prefix: prefix) }
+                } else if let url = standaloneLink(text) {
+                    return .url(url)
+                }
             }
-            var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
-            current = (parent as! AXUIElement)
+            current = elementAttribute(kAXParentAttribute, of: element)
         }
-        return nil
+        return menuTarget
+    }
+
+    private static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private static func elementAttribute(_ name: String, of element: AXUIElement) -> AXUIElement? {
+        guard let value = attribute(name, of: element), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private static func copyLinkFromContextMenu(of element: AXUIElement, prefix: String) -> LinkResult {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success else { return .noLink() }
+        let app = AXUIElementCreateApplication(pid)
+        func focusedMenu() -> AXUIElement? {
+            guard let focused = elementAttribute(kAXFocusedUIElementAttribute, of: app),
+                  (attribute(kAXRoleAttribute, of: focused) as? String) == kAXMenuRole else { return nil }
+            return focused
+        }
+
+        guard focusedMenu() == nil,
+              AXUIElementPerformAction(element, kAXShowMenuAction as CFString) == .success else { return .noLink() }
+        var menu = focusedMenu()
+        for _ in 0..<4 where menu == nil {
+            Thread.sleep(forTimeInterval: 0.05)
+            menu = focusedMenu()
+        }
+        guard let menu else { return .noLink() }
+        defer { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+        guard let items = attribute(kAXChildrenAttribute, of: menu) as? [AXUIElement] else { return .noLink() }
+        // shortcut: match English copy commands until apps expose a language-independent action.
+        guard let copy = items.first(where: { item in
+            guard (attribute(kAXRoleAttribute, of: item) as? String) == kAXMenuItemRole,
+                  let title = (attribute(kAXTitleAttribute, of: item) as? String)?.lowercased() else { return false }
+            return title == "copy link" || title == "copy link address"
+        }) else { return .noLink() }
+
+        guard let currentMenu = focusedMenu(), CFEqual(currentMenu, menu) else { return .noLink() }
+        let clipboard = NSPasteboard.general
+        let changeCount = clipboard.changeCount
+        guard AXUIElementPerformAction(copy, kAXPressAction as CFString) == .success else {
+            return .noLink(clipboardUnchanged: false)
+        }
+        for _ in 0..<4 where clipboard.changeCount == changeCount {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let copiedCount = clipboard.changeCount
+        // The clipboard does not identify who wrote an unexpected value.
+        guard copiedCount != changeCount,
+              let text = clipboard.string(forType: .string),
+              let url = copiedWebLink(text, matching: prefix),
+              clipboard.changeCount == copiedCount else { return .noLink(clipboardUnchanged: false) }
+        return .url(url, clipboardChangeCount: copiedCount)
     }
 
     private func updateShortcutTitle() {

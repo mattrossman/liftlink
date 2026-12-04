@@ -27,4 +27,19 @@ assert(standaloneLink("HTTPS://example.com") != nil)
 for text in ["", "lib.rs", "README.md", "example.com", "me@example.com", "Review https://example.com", "https://example.com then https://example.org", "👀 https://example.com"] {
     assert(standaloneLink(text) == nil)
 }
+assert(truncatedWebLinkPrefix("example.com/long-path…") == "example.com/long-path")
+assert(truncatedWebLinkPrefix("https://example.com/long-path...") == "https://example.com/long-path")
+assert(truncatedWebLinkPrefix("http://localhost:8080/path…") == "http://localhost:8080/path")
+assert(truncatedWebLinkPrefix("http://[::1]/path…") == "http://[::1]/path")
+assert(truncatedWebLinkPrefix("example.com/redirect?to=https://other.example/lo…") == "example.com/redirect?to=https://other.example/lo")
+for text in ["Wait…", "example.com/complete", "See example.com/long-path…", "file:///tmp/example.com…"] {
+    assert(truncatedWebLinkPrefix(text) == nil)
+}
+let copied = "https://example.com/long-path?tag=one%26two#section..."
+assert(copiedWebLink(copied, matching: "example.com/long-path") == copied)
+assert(copiedWebLink(copied, matching: "https://example.com/long-path") == copied)
+assert(copiedWebLink(copied, matching: "HTTPS://example.com/long-path") == copied)
+assert(copiedWebLink(copied, matching: "http://example.com/long-path") == nil)
+assert(copiedWebLink(copied, matching: "example.com/unrelated") == nil)
+assert(copiedWebLink(copied + "\nhttps://example.org/", matching: "example.com/long-path") == nil)
 print("Link preview checks passed.")
