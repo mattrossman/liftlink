@@ -70,6 +70,37 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         case noLink(clipboardUnchanged: Bool = true)
     }
 
+    private struct CopyToast {
+        let panel: NSPanel
+        let title: NSTextField
+        let detail: NSTextField
+        let icon: NSImageView
+    }
+
+    private static let copyCheckmark = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Success")
+    private static let stackedCheckmark: NSImage? = {
+        guard let checkmark = copyCheckmark else { return nil }
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let front = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width * 0.82, height: bounds.height * 0.82)
+            let back = NSRect(x: bounds.maxX - front.width, y: bounds.maxY - front.height, width: front.width, height: front.height)
+            let mask = CGMutablePath()
+            mask.addRect(bounds)
+            mask.addEllipse(in: front.insetBy(dx: -1, dy: -1))
+            context.saveGState()
+            context.addPath(mask)
+            context.clip(using: .evenOdd)
+            context.setFillColor(NSColor.black.cgColor)
+            context.fillEllipse(in: back)
+            context.restoreGState()
+            checkmark.draw(in: front)
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Success"
+        return image
+    }()
+
     private var status: NSStatusItem!
     private var tap: CFMachPort?
     private var swallowedDown = false
@@ -79,9 +110,9 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private var copiedLinks: [String] = []
     private var messageClear: DispatchWorkItem?
     private var settingsWindow: NSWindow?
-    private var toastWindows: [NSPanel] = []
-    private var toastChainID = -1
-    private var toastShownAt: DispatchTime?
+    private var toast: CopyToast?
+    private var toastChainID: Int?
+    private var toastDismissal: DispatchWorkItem?
     private var shortcutButton: ShortcutRecorder?
     private var loginButton: NSButton?
     private var loginStatus: NSTextField?
@@ -157,12 +188,12 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             swallowedDown = false
             chainID += 1
-            dismissToasts()
+            scheduleToastDismissal()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
         if type == .flagsChanged && !event.flags.intersection(modifierMask).isSuperset(of: modifiers) {
-            if toastChainID == chainID { dismissToasts() }
+            if toastChainID == chainID { scheduleToastDismissal() }
             chainID += 1
         }
         if type == .leftMouseUp && swallowedDown {
@@ -203,9 +234,10 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                     self.copiedLinks.append(url)
                     clipboard.clearContents()
                     clipboard.setString(self.copiedLinks.joined(separator: "\n"), forType: .string)
-                    let message = self.copiedLinks.count == 1 ? "Link copied" : "\(self.copiedLinks.count) links copied"
+                    let count = self.copiedLinks.count
+                    let message = count == 1 ? "Link copied" : "\(count) links copied"
                     self.show(message)
-                    self.showToast("Link copied", success: true, detail: destinationLabel(url), chainID: clickChainID)
+                    self.showToast(message, copyCount: count, detail: destinationLabel(url), chainID: clickChainID)
                     self.playSound()
                 } else {
                     self.show("No link found")
@@ -215,7 +247,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                     } else {
                         detail = "Clipboard may have changed"
                     }
-                    self.showToast("No link found", success: false, detail: detail, chainID: clickChainID)
+                    self.showToast("No link found", copyCount: 0, detail: detail, chainID: clickChainID)
                     NSSound.beep()
                 }
             }
@@ -414,23 +446,48 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showToast(_ message: String, success: Bool, detail: String, chainID: Int) {
+    private func showToast(_ message: String, copyCount: Int, detail: String, chainID: Int) {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
-        if toastChainID != chainID {
-            toastWindows.forEach { $0.orderOut(nil) }
-            toastWindows.removeAll()
-            toastChainID = chainID
+        toastDismissal?.cancel()
+        toastDismissal = nil
+
+        let isNew = self.toast == nil
+        let toast = self.toast ?? makeToast()
+        self.toast = toast
+        toastChainID = chainID
+        toast.title.stringValue = message
+        toast.detail.stringValue = detail
+
+        let success = copyCount > 0
+        switch copyCount {
+        case 0:
+            toast.icon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Failure")
+        case 1:
+            toast.icon.image = Self.copyCheckmark
+        default:
+            toast.icon.image = Self.stackedCheckmark
         }
-        if toastWindows.isEmpty { toastShownAt = .now() }
-        let label = NSTextField(labelWithString: message)
-        label.font = .systemFont(ofSize: 14, weight: .medium)
-        let detailLabel = NSTextField(labelWithString: detail)
-        detailLabel.font = .systemFont(ofSize: 12)
+        toast.icon.contentTintColor = success ? .systemGreen : .systemRed
+
         let bounds = screen.visibleFrame
         let width = success
-            ? min(max(300, ceil(detailLabel.intrinsicContentSize.width) + 60), 560, bounds.width - 48)
+            ? min(max(300, ceil(toast.detail.intrinsicContentSize.width) + 60), 560, bounds.width - 48)
             : 300
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 56), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let frame = NSRect(x: bounds.maxX - width - 24, y: bounds.minY + 24, width: width, height: 56)
+        toast.panel.setFrame(frame, display: true)
+        if isNew {
+            toast.panel.alphaValue = 0
+            toast.panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.35
+                toast.panel.animator().alphaValue = 1
+            }
+        }
+        if chainID != self.chainID { scheduleToastDismissal() }
+    }
+
+    private func makeToast() -> CopyToast {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 56), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -446,6 +503,10 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         view.layer?.masksToBounds = true
         let icon = NSImageView()
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        let detailLabel = NSTextField(labelWithString: "")
+        detailLabel.font = .systemFont(ofSize: 12)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.lineBreakMode = .byTruncatingMiddle
         detailLabel.maximumNumberOfLines = 1
@@ -471,33 +532,21 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             content.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         ])
         panel.contentView = view
-        toastWindows.append(panel)
-        label.stringValue = message
-        icon.image = NSImage(systemSymbolName: success ? "checkmark.circle.fill" : "xmark.circle.fill", accessibilityDescription: success ? "Success" : "Failure")
-        icon.contentTintColor = success ? .systemGreen : .systemRed
-        let maxVisible = max(1, Int((bounds.height - 48) / 64))
-        while toastWindows.count > maxVisible { toastWindows.removeFirst().orderOut(nil) }
-        for (index, window) in toastWindows.enumerated() {
-            window.setFrameOrigin(NSPoint(x: bounds.maxX - window.frame.width - 24, y: bounds.minY + 24 + CGFloat(toastWindows.count - 1 - index) * 64))
-        }
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.35
-            panel.animator().alphaValue = 1
-        }
-        if chainID != self.chainID { dismissToasts() }
+        return CopyToast(panel: panel, title: label, detail: detailLabel, icon: icon)
     }
 
-    private func dismissToasts() {
-        guard let shownAt = toastShownAt else { return }
-        let dismissedChainID = toastChainID
-        DispatchQueue.main.asyncAfter(deadline: max(.now(), shownAt + 2)) { [weak self] in
-            guard let self, self.toastChainID == dismissedChainID, self.chainID != dismissedChainID else { return }
-            self.toastWindows.forEach { $0.orderOut(nil) }
-            self.toastWindows.removeAll()
-            self.toastShownAt = nil
+    private func scheduleToastDismissal() {
+        guard toast != nil else { return }
+        toastDismissal?.cancel()
+        let dismissal = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.toast?.panel.orderOut(nil)
+            self.toast = nil
+            self.toastChainID = nil
+            self.toastDismissal = nil
         }
+        toastDismissal = dismissal
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: dismissal)
     }
 
     private func show(_ message: String) {
