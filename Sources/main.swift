@@ -427,7 +427,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         let detailLabel = NSTextField(labelWithString: detail)
         detailLabel.font = .systemFont(ofSize: 12)
         let bounds = screen.visibleFrame
-        let width = detail.hasPrefix("/")
+        let width = success
             ? min(max(300, ceil(detailLabel.intrinsicContentSize.width) + 60), 560, bounds.width - 48)
             : 300
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 56), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

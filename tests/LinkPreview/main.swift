@@ -15,7 +15,9 @@ for description in ["", "/", "//example.com/file", "Open /tmp/draft.md", "draft.
 let ambiguousTooltip = try archive(["/tmp/a", "/tmp/b"])
 assert(fileLink(fromCustomContent: ambiguousTooltip) == nil)
 
-assert(destinationLabel("https://example.com/a/b?token=secret#section") == "example.com/a/b")
+assert(destinationLabel("https://example.com/?source=liftlink#bookmark") == "example.com/?source=liftlink#bookmark")
+assert(destinationLabel("https://example.com/a%20b?tag=one%26two&sort=recent") == "example.com/a%20b?tag=one%26two&sort=recent")
+assert(destinationLabel("https://example.com/#section%202") == "example.com/#section%202")
 assert(destinationLabel("http://localhost:8080/a%20b") == "localhost:8080/a%20b")
 assert(destinationLabel("http://[::1]:8080/path") == "[::1]:8080/path")
 assert(destinationLabel("https://user:password@example.com/") == "example.com/")

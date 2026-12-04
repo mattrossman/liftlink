@@ -67,7 +67,9 @@ func destinationLabel(_ value: String) -> String {
     }
     if let host = url.host, !host.isEmpty {
         let port = url.port.map { ":\($0)" } ?? ""
-        return host + port + url.percentEncodedPath
+        let query = url.percentEncodedQuery.map { "?\($0)" } ?? ""
+        let fragment = url.percentEncodedFragment.map { "#\($0)" } ?? ""
+        return host + port + url.percentEncodedPath + query + fragment
     }
     if let scheme = url.scheme { return "\(scheme) link" }
     return "Link"
