@@ -73,33 +73,37 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private struct CopyToast {
         let panel: NSPanel
         let title: NSTextField
-        let detail: NSTextField
+        let count: ToastCount
         let icon: NSImageView
+        let missedLinkNotice: NSTextField
+        let journal: ToastJournal
     }
 
-    private static let copyCheckmark = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Success")
-    private static let stackedCheckmark: NSImage? = {
-        guard let checkmark = copyCheckmark else { return nil }
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
-            guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            let front = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width * 0.82, height: bounds.height * 0.82)
-            let back = NSRect(x: bounds.maxX - front.width, y: bounds.maxY - front.height, width: front.width, height: front.height)
-            let mask = CGMutablePath()
-            mask.addRect(bounds)
-            mask.addEllipse(in: front.insetBy(dx: -1, dy: -1))
-            context.saveGState()
-            context.addPath(mask)
-            context.clip(using: .evenOdd)
-            context.setFillColor(NSColor.black.cgColor)
-            context.fillEllipse(in: back)
-            context.restoreGState()
-            checkmark.draw(in: front)
-            return true
-        }
-        image.isTemplate = true
-        image.accessibilityDescription = "Success"
-        return image
-    }()
+    private struct ToastCount {
+        let viewport: NSView
+        let current: NSTextField
+        let outgoing: NSTextField
+    }
+
+    private struct ToastRow {
+        let view: NSView
+        let label: NSTextField
+        let dot: NSImageView
+    }
+
+    private struct ToastJournal {
+        let viewport: NSView
+        let rows: [ToastRow]
+        let departing: ToastRow
+        let overflow: NSTextField
+    }
+
+    private static let toastMaximumRows = 10
+    private static let toastRowHeight: CGFloat = 22
+    private static let toastWidth: CGFloat = 300
+    private static let toastSingleHeight: CGFloat = 62
+    private static let toastBottomInset: CGFloat = 8
+    private static let toastOverflowHeight: CGFloat = 18
 
     private var status: NSStatusItem!
     private var tap: CFMachPort?
@@ -108,6 +112,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private var chainID = 0
     private var copiedChainID = -1
     private var copiedLinks: [String] = []
+    private var copiedClipboardChangeCount: Int?
     private var messageClear: DispatchWorkItem?
     private var settingsWindow: NSWindow?
     private var toast: CopyToast?
@@ -232,22 +237,27 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                         self.copiedLinks = []
                     }
                     self.copiedLinks.append(url)
-                    clipboard.clearContents()
-                    clipboard.setString(self.copiedLinks.joined(separator: "\n"), forType: .string)
+                    let writtenChangeCount = clipboard.clearContents()
+                    let written = clipboard.setString(self.copiedLinks.joined(separator: "\n"), forType: .string)
+                    self.copiedClipboardChangeCount = written ? writtenChangeCount : nil
                     let count = self.copiedLinks.count
                     let message = count == 1 ? "Link copied" : "\(count) links copied"
                     self.show(message)
-                    self.showToast(message, copyCount: count, detail: destinationLabel(url), chainID: clickChainID)
+                    self.showCopiedLinks(chainID: clickChainID)
                     self.playSound()
                 } else {
                     self.show("No link found")
-                    let detail: String
-                    if case .noLink(clipboardUnchanged: true) = result {
-                        detail = "Clipboard unchanged"
+                    if self.copiedClipboardChangeCount == clipboard.changeCount {
+                        self.showCopiedLinks(chainID: clickChainID, missed: true)
                     } else {
-                        detail = "Clipboard may have changed"
+                        let detail: String
+                        if case .noLink(clipboardUnchanged: true) = result {
+                            detail = "Clipboard unchanged"
+                        } else {
+                            detail = "Clipboard may have changed"
+                        }
+                        self.showToast(copyCount: 0, previews: [detail], chainID: clickChainID)
                     }
-                    self.showToast("No link found", copyCount: 0, detail: detail, chainID: clickChainID)
                     NSSound.beep()
                 }
             }
@@ -446,48 +456,179 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showToast(_ message: String, copyCount: Int, detail: String, chainID: Int) {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
+    private func showCopiedLinks(chainID: Int, missed: Bool = false) {
+        let previews = copiedLinks.suffix(Self.toastMaximumRows).reversed().map(destinationLabel)
+        showToast(copyCount: copiedLinks.count, previews: previews, chainID: chainID, missed: missed)
+    }
+
+    private func showToast(copyCount: Int, previews: [String], chainID: Int, missed: Bool = false) {
+        guard !previews.isEmpty,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         toastDismissal?.cancel()
         toastDismissal = nil
 
+        if missed, let toast, toast.panel.screen == screen,
+           toast.count.current.stringValue == String(copyCount) {
+            toastChainID = chainID
+            toast.missedLinkNotice.isHidden = false
+            if chainID != self.chainID { scheduleToastDismissal() }
+            return
+        }
+
         let isNew = self.toast == nil
         let toast = self.toast ?? makeToast()
+        let success = copyCount > 0
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let sameScreen = toast.panel.screen == screen
+        let advancesChain = !missed && copyCount > 1 && !toast.count.current.stringValue.isEmpty
+            && toastChainID == chainID && sameScreen && !reduceMotion
+        let bounds = screen.visibleFrame
+        let availableHeight = bounds.height - 48 - Self.toastSingleHeight - Self.toastOverflowHeight
+        let visibleLimit = max(1, min(Self.toastMaximumRows, 1 + Int(availableHeight / Self.toastRowHeight)))
+        let visibleCount = min(visibleLimit, previews.count)
+        let overflow = max(0, copyCount - visibleCount)
+        let overflowHeight = overflow > 0 ? Self.toastOverflowHeight : 0
+
         self.toast = toast
         toastChainID = chainID
-        toast.title.stringValue = message
-        toast.detail.stringValue = detail
-
-        let success = copyCount > 0
-        switch copyCount {
-        case 0:
-            toast.icon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Failure")
-        case 1:
-            toast.icon.image = Self.copyCheckmark
-        default:
-            toast.icon.image = Self.stackedCheckmark
-        }
+        toast.missedLinkNotice.isHidden = !missed
+        updateToastTitle(toast, copyCount: copyCount, animated: advancesChain)
+        updateToastJournal(toast.journal, previews: previews.prefix(visibleCount), overflow: overflow,
+                           success: success, animated: advancesChain)
+        toast.icon.image = NSImage(systemSymbolName: success ? "checkmark.circle.fill" : "xmark.circle.fill", accessibilityDescription: success ? "Success" : "Failure")
         toast.icon.contentTintColor = success ? .systemGreen : .systemRed
 
-        let bounds = screen.visibleFrame
-        let width = success
-            ? min(max(300, ceil(toast.detail.intrinsicContentSize.width) + 60), 560, bounds.width - 48)
-            : 300
-        let frame = NSRect(x: bounds.maxX - width - 24, y: bounds.minY + 24, width: width, height: 56)
-        toast.panel.setFrame(frame, display: true)
-        if isNew {
-            toast.panel.alphaValue = 0
-            toast.panel.orderFrontRegardless()
+        let width = min(Self.toastWidth, bounds.width - 48)
+        let height = Self.toastSingleHeight + CGFloat(visibleCount - 1) * Self.toastRowHeight + overflowHeight
+        let frame = NSRect(x: bounds.maxX - width - 24, y: bounds.minY + 24, width: width, height: height)
+        if !isNew && !reduceMotion && sameScreen {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.35
-                toast.panel.animator().alphaValue = 1
+                context.duration = 0.2
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+                toast.panel.animator().setFrame(frame, display: true)
+            }
+        } else {
+            toast.panel.setFrame(frame, display: true)
+        }
+
+        if isNew {
+            toast.panel.alphaValue = reduceMotion ? 1 : 0
+            toast.panel.orderFrontRegardless()
+            if !reduceMotion {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.16
+                    toast.panel.animator().alphaValue = 1
+                }
             }
         }
         if chainID != self.chainID { scheduleToastDismissal() }
     }
 
+    private func updateToastJournal(
+        _ journal: ToastJournal, previews: ArraySlice<String>, overflow: Int, success: Bool, animated: Bool
+    ) {
+        let rowHeight = Self.toastRowHeight
+        let latestOffset = journal.rows.first?.view.layer?.presentation()?.transform.m42 ?? 0
+        let lastVisible = journal.rows[previews.count - 1]
+        let departing = journal.departing
+        let hasDepartingRow = animated && overflow > 0 && !lastVisible.view.isHidden
+        departing.label.stringValue = hasDepartingRow ? lastVisible.label.stringValue : ""
+        departing.view.isHidden = !hasDepartingRow
+        departing.view.layer?.removeAnimation(forKey: "push")
+
+        let viewportBottom = Self.toastBottomInset + (overflow > 0 ? Self.toastOverflowHeight : 0)
+        let viewportTop = journal.viewport.frame.maxY
+        journal.viewport.frame.origin.y = viewportBottom
+        journal.viewport.frame.size.height = max(0, viewportTop - viewportBottom)
+        journal.overflow.isHidden = overflow == 0
+        journal.overflow.stringValue = overflow > 0 ? "+\(overflow) more" : ""
+        departing.view.frame.origin.y = journal.viewport.bounds.maxY - CGFloat(previews.count + 1) * rowHeight
+
+        let slide = Self.toastRowSpring(from: rowHeight + latestOffset)
+        for (index, row) in journal.rows.enumerated() {
+            row.view.layer?.removeAnimation(forKey: "push")
+            row.view.isHidden = index >= previews.count
+            guard !row.view.isHidden else { continue }
+            row.label.stringValue = previews[previews.startIndex + index]
+            guard animated else { continue }
+            if index == 0 {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.16
+                let arrival = CAAnimationGroup()
+                arrival.animations = [fade, slide]
+                arrival.duration = slide.duration
+                row.view.layer?.add(arrival, forKey: "push")
+            } else {
+                row.view.layer?.add(slide, forKey: "push")
+            }
+        }
+        journal.rows[0].label.textColor = success ? .labelColor : .secondaryLabelColor
+        journal.rows[0].dot.contentTintColor = success ? .systemGreen : .systemRed
+        if hasDepartingRow { departing.view.layer?.add(slide, forKey: "push") }
+    }
+
+    private func updateToastTitle(_ toast: CopyToast, copyCount: Int, animated: Bool) {
+        let count = toast.count
+        let rowHeight = count.viewport.bounds.height
+        let currentOffset = count.current.layer?.presentation()?.transform.m42 ?? 0
+        let outgoingOffset = count.outgoing.layer?.presentation()?.transform.m42 ?? 0
+        let outgoingIsVisible = currentOffset < -rowHeight / 2 && !count.outgoing.stringValue.isEmpty
+        let oldValue = outgoingIsVisible ? count.outgoing.stringValue : count.current.stringValue
+        let oldOffset = outgoingIsVisible ? outgoingOffset : currentOffset
+        count.current.layer?.removeAnimation(forKey: "roll")
+        count.outgoing.layer?.removeAnimation(forKey: "roll")
+        count.current.stringValue = copyCount > 0 ? String(copyCount) : ""
+        count.outgoing.stringValue = animated ? oldValue : ""
+
+        let width = ceil(count.current.intrinsicContentSize.width)
+        count.viewport.setFrameSize(NSSize(width: width, height: rowHeight))
+        for number in [count.current, count.outgoing] { number.frame = count.viewport.bounds }
+        count.viewport.isHidden = copyCount == 0
+        let start = count.viewport.frame.minX + (copyCount > 0 ? width + 4 : 0)
+        var titleFrame = toast.title.frame
+        titleFrame.size.width += titleFrame.minX - start
+        titleFrame.origin.x = start
+        toast.title.frame = titleFrame
+        toast.title.stringValue = copyCount == 0 ? "No link found" : copyCount == 1 ? "link copied" : "links copied"
+        toast.title.setAccessibilityLabel(copyCount > 0 ? "\(copyCount) \(toast.title.stringValue)" : toast.title.stringValue)
+
+        guard animated, !oldValue.isEmpty else { return }
+        for (label, from, to) in [
+            (count.current, oldOffset - rowHeight, CGFloat.zero),
+            (count.outgoing, oldOffset, rowHeight),
+        ] {
+            let slide = CABasicAnimation(keyPath: "transform.translation.y")
+            slide.fromValue = from
+            slide.toValue = to
+            slide.duration = 0.2
+            let visible = CABasicAnimation(keyPath: "opacity")
+            visible.fromValue = 1
+            visible.toValue = 1
+            visible.duration = slide.duration
+            let roll = CAAnimationGroup()
+            roll.animations = [slide, visible]
+            roll.duration = slide.duration
+            roll.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            label.layer?.add(roll, forKey: "roll")
+        }
+    }
+
+    private static func toastRowSpring(from offset: CGFloat) -> CASpringAnimation {
+        let spring = CASpringAnimation(keyPath: "transform.translation.y")
+        spring.stiffness = 1200
+        spring.damping = 66
+        spring.fromValue = offset
+        spring.toValue = 0
+        spring.duration = spring.settlingDuration
+        return spring
+    }
+
     private func makeToast() -> CopyToast {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 56), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let width = Self.toastWidth
+        let height = Self.toastSingleHeight
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -501,38 +642,89 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         view.wantsLayer = true
         view.layer?.cornerRadius = 12
         view.layer?.masksToBounds = true
-        let icon = NSImageView()
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        let icon = NSImageView(frame: NSRect(x: 14, y: height - 24, width: 14, height: 14))
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        icon.autoresizingMask = [.minYMargin]
         let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 14, weight: .medium)
-        let detailLabel = NSTextField(labelWithString: "")
-        detailLabel.font = .systemFont(ofSize: 12)
-        detailLabel.textColor = .secondaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingMiddle
-        detailLabel.maximumNumberOfLines = 1
-        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let text = NSStackView(views: [label, detailLabel])
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 2
-        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let content = NSStackView(views: [icon, text])
-        content.orientation = .horizontal
-        content.alignment = .centerY
-        content.spacing = 10
-        content.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(content)
-        NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 18),
-            icon.heightAnchor.constraint(equalToConstant: 18),
-            detailLabel.widthAnchor.constraint(equalTo: text.widthAnchor),
-            content.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            content.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            content.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-        ])
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.frame = NSRect(x: 36, y: height - 27, width: width - 50, height: 18)
+        label.autoresizingMask = [.width, .minYMargin]
+        let missedLinkNotice = NSTextField(labelWithString: "No link found")
+        missedLinkNotice.frame = NSRect(x: width - 110, y: height - 26, width: 96, height: 16)
+        missedLinkNotice.alignment = .right
+        missedLinkNotice.font = .systemFont(ofSize: 11, weight: .medium)
+        missedLinkNotice.textColor = .systemRed
+        missedLinkNotice.autoresizingMask = [.minXMargin, .minYMargin]
+        let countViewport = NSView(frame: NSRect(x: label.frame.minX, y: label.frame.minY, width: 0, height: label.frame.height))
+        countViewport.autoresizingMask = [.minYMargin]
+        countViewport.wantsLayer = true
+        countViewport.layer?.masksToBounds = true
+        let outgoingCount = NSTextField(labelWithString: "")
+        let currentCount = NSTextField(labelWithString: "")
+        for number in [outgoingCount, currentCount] {
+            number.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+            number.setAccessibilityElement(false)
+            number.wantsLayer = true
+            countViewport.addSubview(number)
+        }
+        outgoingCount.layer?.opacity = 0
+        let count = ToastCount(viewport: countViewport, current: currentCount, outgoing: outgoingCount)
+
+        let divider = NSBox(frame: NSRect(x: 14, y: height - 30, width: width - 28, height: 1))
+        divider.boxType = .separator
+        divider.autoresizingMask = [.width, .minYMargin]
+
+        let journal = makeToastJournal(width: width)
+        for subview in [icon, label, countViewport, missedLinkNotice, divider, journal.viewport, journal.overflow] {
+            view.addSubview(subview)
+        }
         panel.contentView = view
-        return CopyToast(panel: panel, title: label, detail: detailLabel, icon: icon)
+        return CopyToast(panel: panel, title: label, count: count, icon: icon,
+                         missedLinkNotice: missedLinkNotice, journal: journal)
+    }
+
+    private func makeToastJournal(width: CGFloat) -> ToastJournal {
+        let rowHeight = Self.toastRowHeight
+        let viewport = NSView(frame: NSRect(x: 14, y: Self.toastBottomInset, width: width - 28, height: rowHeight))
+        viewport.autoresizingMask = [.width, .height]
+        viewport.wantsLayer = true
+        viewport.layer?.masksToBounds = true
+        let rows = (0..<Self.toastMaximumRows).map { index in
+            let frame = NSRect(x: 0, y: -CGFloat(index) * rowHeight, width: viewport.bounds.width, height: rowHeight)
+            return makeToastRow(frame: frame)
+        }
+        let departing = makeToastRow(frame: rows.last!.view.frame.offsetBy(dx: 0, dy: -rowHeight))
+        departing.label.setAccessibilityElement(false)
+        viewport.addSubview(departing.view)
+        for row in rows.reversed() { viewport.addSubview(row.view) }
+
+        let overflow = NSTextField(labelWithString: "")
+        overflow.frame = NSRect(x: 27, y: Self.toastBottomInset, width: width - 41, height: Self.toastOverflowHeight)
+        overflow.autoresizingMask = [.width]
+        overflow.font = .systemFont(ofSize: 11, weight: .medium)
+        overflow.textColor = .secondaryLabelColor
+        return ToastJournal(viewport: viewport, rows: rows, departing: departing, overflow: overflow)
+    }
+
+    private func makeToastRow(frame: NSRect) -> ToastRow {
+        let dot = NSImageView(frame: NSRect(x: 0, y: (frame.height - 5) / 2, width: 5, height: 5))
+        dot.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)
+        dot.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 5, weight: .medium)
+        dot.contentTintColor = .tertiaryLabelColor
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        label.frame = NSRect(x: 13, y: (frame.height - 16) / 2, width: frame.width - 13, height: 16)
+        label.autoresizingMask = [.width]
+        let view = NSView(frame: frame)
+        view.isHidden = true
+        view.autoresizingMask = [.width, .minYMargin]
+        view.wantsLayer = true
+        view.addSubview(dot)
+        view.addSubview(label)
+        return ToastRow(view: view, label: label, dot: dot)
     }
 
     private func scheduleToastDismissal() {
