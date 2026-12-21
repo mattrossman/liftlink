@@ -29,19 +29,27 @@ assert(standaloneLink("HTTPS://example.com") != nil)
 for text in ["", "lib.rs", "README.md", "example.com", "me@example.com", "Review https://example.com", "https://example.com then https://example.org", "👀 https://example.com"] {
     assert(standaloneLink(text) == nil)
 }
-assert(truncatedWebLinkPrefix("example.com/long-path…") == "example.com/long-path")
-assert(truncatedWebLinkPrefix("https://example.com/long-path...") == "https://example.com/long-path")
-assert(truncatedWebLinkPrefix("http://localhost:8080/path…") == "http://localhost:8080/path")
-assert(truncatedWebLinkPrefix("http://[::1]/path…") == "http://[::1]/path")
-assert(truncatedWebLinkPrefix("example.com/redirect?to=https://other.example/lo…") == "example.com/redirect?to=https://other.example/lo")
-for text in ["Wait…", "example.com/complete", "See example.com/long-path…", "file:///tmp/example.com…"] {
-    assert(truncatedWebLinkPrefix(text) == nil)
+assert(TruncatedWebLink("http://localhost:8080/path…") != nil)
+assert(TruncatedWebLink("http://[::1]/path…") != nil)
+assert(TruncatedWebLink("example.com/redirect?to=https://other.example/lo…") != nil)
+for text in ["Wait…", "example.com/complete", "See example.com/long-path…", "file:///tmp/example.com…", "https://example.com/a...b"] {
+    assert(TruncatedWebLink(text) == nil)
 }
 let copied = "https://example.com/long-path?tag=one%26two#section..."
-assert(copiedWebLink(copied, matching: "example.com/long-path") == copied)
-assert(copiedWebLink(copied, matching: "https://example.com/long-path") == copied)
-assert(copiedWebLink(copied, matching: "HTTPS://example.com/long-path") == copied)
-assert(copiedWebLink(copied, matching: "http://example.com/long-path") == nil)
-assert(copiedWebLink(copied, matching: "example.com/unrelated") == nil)
-assert(copiedWebLink(copied + "\nhttps://example.org/", matching: "example.com/long-path") == nil)
+for label in ["example.com/long-path…", "https://example.com/long-path...", "HTTPS://example.com/long-path…"] {
+    assert(TruncatedWebLink(label)?.destination(from: copied) == copied)
+}
+for label in ["http://example.com/long-path…", "example.com/unrelated…"] {
+    let preview = TruncatedWebLink(label)
+    assert(preview != nil && preview?.destination(from: copied) == nil)
+}
+assert(TruncatedWebLink("example.com/long-path…")?.destination(from: copied + "\nhttps://example.org/") == nil)
+
+let initiative = "https://example.com/initiative/liftlink-test/overview"
+for label in ["example.com/initiative/…/overview", "example.com/initiative/.../overview"] {
+    let preview = TruncatedWebLink(label)
+    assert(preview?.destination(from: initiative) == initiative)
+    assert(preview?.destination(from: "https://example.com/initiative/liftlink-test/settings") == nil)
+    assert(preview?.destination(from: "https://example.org/initiative/liftlink-test/overview") == nil)
+}
 print("Link preview checks passed.")

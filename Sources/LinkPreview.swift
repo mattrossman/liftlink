@@ -22,35 +22,42 @@ func standaloneLink(_ text: String) -> String? {
     return url.absoluteString
 }
 
-func truncatedWebLinkPrefix(_ text: String) -> String? {
-    let suffixLength: Int
-    if text.hasSuffix("…") {
-        suffixLength = 1
-    } else if text.hasSuffix("...") {
-        suffixLength = 3
-    } else {
-        return nil
-    }
-    let prefix = String(text.dropLast(suffixLength))
-    let explicitAddress = webLinkAddress(prefix)
-    let address = explicitAddress ?? prefix[...]
-    guard address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-          let host = URLComponents(string: "https://" + address)?.host, !host.isEmpty,
-          explicitAddress != nil || host.contains(".") else { return nil }
-    return prefix
-}
+struct TruncatedWebLink {
+    private let prefix: String
+    private let suffix: String
 
-func copiedWebLink(_ text: String, matching prefix: String) -> String? {
-    let expectedAddress = webLinkAddress(prefix)
-    guard let address = webLinkAddress(text),
-          text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-          let host = URLComponents(string: text)?.host, !host.isEmpty,
-          address.hasPrefix(expectedAddress ?? prefix[...]) else { return nil }
-    if let expectedAddress,
-       text[..<address.startIndex].lowercased() != prefix[..<expectedAddress.startIndex].lowercased() {
-        return nil
+    init?(_ text: String) {
+        guard text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let ellipsis = text.range(of: "…", options: [.anchored, .backwards])
+                ?? text.range(of: "...", options: [.anchored, .backwards])
+                ?? text.range(of: "…")
+                ?? text.range(of: "...") else { return nil }
+        let prefix = String(text[..<ellipsis.lowerBound])
+        let suffix = String(text[ellipsis.upperBound...])
+        let explicitAddress = webLinkAddress(prefix)
+        let address = explicitAddress ?? prefix[...]
+        // Keep literal dots inside complete links with an explicit scheme.
+        guard (suffix.isEmpty || explicitAddress == nil),
+              let host = URLComponents(string: "https://" + address)?.host, !host.isEmpty,
+              explicitAddress != nil || host.contains(".") else { return nil }
+        self.prefix = prefix
+        self.suffix = suffix
     }
-    return text
+
+    func destination(from text: String) -> String? {
+        let expectedAddress = webLinkAddress(prefix)
+        let addressPrefix = expectedAddress ?? prefix[...]
+        guard let address = webLinkAddress(text),
+              text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let host = URLComponents(string: text)?.host, !host.isEmpty,
+              address.hasPrefix(addressPrefix),
+              address.dropFirst(addressPrefix.count).hasSuffix(suffix) else { return nil }
+        if let expectedAddress,
+           text[..<address.startIndex].lowercased() != prefix[..<expectedAddress.startIndex].lowercased() {
+            return nil
+        }
+        return text
+    }
 }
 
 private func webLinkAddress(_ text: String) -> Substring? {

@@ -62,12 +62,16 @@ final class ShortcutRecorder: NSButton {
 final class LiftLink: NSObject, NSApplicationDelegate {
     private enum LinkTarget {
         case url(String)
-        case contextMenu(AXUIElement, prefix: String)
+        case contextMenu(AXUIElement, TruncatedWebLink)
     }
 
     private enum LinkResult {
         case url(String, clipboardChangeCount: Int? = nil)
         case noLink(clipboardUnchanged: Bool = true)
+    }
+
+    private final class MenuOpening {
+        var menu: AXUIElement?
     }
 
     private struct CopyToast {
@@ -190,6 +194,9 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     }
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) {
+            return Unmanaged.passUnretained(event)
+        }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             swallowedDown = false
             chainID += 1
@@ -209,8 +216,11 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             return Unmanaged.passUnretained(event)
         }
         swallowedDown = true
-        let point = event.location
-        let clickChainID = chainID
+        copyLink(at: event.location, chainID: chainID)
+        return nil
+    }
+
+    private func copyLink(at point: CGPoint, chainID clickChainID: Int) {
         linkQueue.async { [weak self] in
             var target = Self.linkTarget(at: point)
             for _ in 0..<3 where target == nil {
@@ -221,8 +231,8 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             switch target {
             case .url(let destination):
                 result = .url(destination)
-            case .contextMenu(let element, let prefix):
-                result = Self.copyLinkFromContextMenu(of: element, prefix: prefix)
+            case .contextMenu(let element, let preview):
+                result = Self.copyLinkFromContextMenu(of: element, matching: preview)
             case nil:
                 result = .noLink()
             }
@@ -262,14 +272,10 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        return nil
     }
 
     private static func linkTarget(at point: CGPoint) -> LinkTarget? {
-        let system = AXUIElementCreateSystemWide()
-        var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success else { return nil }
-        var current = found
+        var current = element(at: point)
         var menuTarget: LinkTarget?
         for _ in 0..<5 {
             guard let element = current else { break }
@@ -286,8 +292,8 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                 return .url(url)
             }
             if role == kAXStaticTextRole, let text = attribute(kAXValueAttribute, of: element) as? String {
-                if let prefix = truncatedWebLinkPrefix(text) {
-                    if menuTarget == nil { menuTarget = .contextMenu(element, prefix: prefix) }
+                if let preview = TruncatedWebLink(text) {
+                    if menuTarget == nil { menuTarget = .contextMenu(element, preview) }
                 } else if let url = standaloneLink(text) {
                     return .url(url)
                 }
@@ -295,6 +301,13 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             current = elementAttribute(kAXParentAttribute, of: element)
         }
         return menuTarget
+    }
+
+    private static func element(at point: CGPoint) -> AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        var found: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success else { return nil }
+        return found
     }
 
     private static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
@@ -308,22 +321,61 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         return (value as! AXUIElement)
     }
 
-    private static func copyLinkFromContextMenu(of element: AXUIElement, prefix: String) -> LinkResult {
+    private static func copyLinkFromContextMenu(of element: AXUIElement, matching preview: TruncatedWebLink) -> LinkResult {
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success else { return .noLink() }
         let app = AXUIElementCreateApplication(pid)
         func focusedMenu() -> AXUIElement? {
-            guard let focused = elementAttribute(kAXFocusedUIElementAttribute, of: app),
-                  (attribute(kAXRoleAttribute, of: focused) as? String) == kAXMenuRole else { return nil }
-            return focused
+            var current = elementAttribute(kAXFocusedUIElementAttribute, of: app)
+            for _ in 0..<5 {
+                guard let node = current else { break }
+                if (attribute(kAXRoleAttribute, of: node) as? String) == kAXMenuRole { return node }
+                current = elementAttribute(kAXParentAttribute, of: node)
+            }
+            return nil
         }
 
-        guard focusedMenu() == nil,
-              AXUIElementPerformAction(element, kAXShowMenuAction as CFString) == .success else { return .noLink() }
-        var menu = focusedMenu()
-        for _ in 0..<4 where menu == nil {
-            Thread.sleep(forTimeInterval: 0.05)
+        // Opening the menu while the original click is still down can race with its release.
+        for _ in 0..<20 where CGEventSource.buttonState(.hidSystemState, button: .left) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard !CGEventSource.buttonState(.hidSystemState, button: .left),
+              focusedMenu() == nil else { return .noLink() }
+        let opening = MenuOpening()
+        var observer: AXObserver?
+        AXObserverCreate(pid, { _, menu, _, context in
+            guard let context else { return }
+            Unmanaged<MenuOpening>.fromOpaque(context).takeUnretainedValue().menu = menu
+        }, &observer)
+        let runLoop = CFRunLoopGetCurrent()
+        let menuOpened = kAXMenuOpenedNotification as CFString
+        let source: CFRunLoopSource?
+        if let observer,
+           AXObserverAddNotification(observer, app, menuOpened, Unmanaged.passUnretained(opening).toOpaque()) == .success {
+            source = AXObserverGetRunLoopSource(observer)
+            CFRunLoopAddSource(runLoop, source, .defaultMode)
+        } else {
+            source = nil
+        }
+        defer {
+            if let source, let observer {
+                CFRunLoopRemoveSource(runLoop, source, .defaultMode)
+                AXObserverRemoveNotification(observer, app, menuOpened)
+            }
+        }
+        var menu: AXUIElement?
+        for attempt in 0..<2 where menu == nil {
+            guard attempt == 0 || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  AXUIElementPerformAction(element, kAXShowMenuAction as CFString) == .success else { return .noLink() }
             menu = focusedMenu()
+            for _ in 0..<4 where menu == nil {
+                if source == nil {
+                    Thread.sleep(forTimeInterval: 0.05)
+                } else {
+                    CFRunLoopRunInMode(.defaultMode, 0.05, true)
+                }
+                menu = focusedMenu() ?? opening.menu
+            }
         }
         guard let menu else { return .noLink() }
         defer { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
@@ -335,22 +387,87 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             return title == "copy link" || title == "copy link address"
         }) else { return .noLink() }
 
-        guard let currentMenu = focusedMenu(), CFEqual(currentMenu, menu) else { return .noLink() }
         let clipboard = NSPasteboard.general
         let changeCount = clipboard.changeCount
-        guard AXUIElementPerformAction(copy, kAXPressAction as CFString) == .success else {
-            return .noLink(clipboardUnchanged: false)
+        var actions: CFArray?
+        AXUIElementCopyActionNames(copy, &actions)
+        // Slack's editor menu can report a successful AXPress without copying.
+        let needsClick = (actions as? [String])?.contains(kAXPressAction) == false
+        let attempts = needsClick ? 2 : 1
+        var attemptedCopy = false
+        for _ in 0..<attempts where clipboard.changeCount == changeCount {
+            guard focusedMenu().map({ CFEqual($0, menu) }) ?? needsClick else { break }
+            let pointer: (restorePosition: CGPoint, menuPosition: CGPoint)?
+            if needsClick {
+                guard let click = clickMenuItem(copy, pid: pid) else { break }
+                pointer = click
+            } else {
+                guard AXUIElementPerformAction(copy, kAXPressAction as CFString) == .success else {
+                    return .noLink(clipboardUnchanged: false)
+                }
+                pointer = nil
+            }
+            attemptedCopy = true
+            for _ in 0..<4 where clipboard.changeCount == changeCount {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if let pointer,
+               let current = CGEvent(source: nil)?.location,
+               cursorIsNear(current, pointer.menuPosition) {
+                CGWarpMouseCursorPosition(pointer.restorePosition)
+            }
         }
-        for _ in 0..<4 where clipboard.changeCount == changeCount {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
+        guard attemptedCopy else { return .noLink() }
         let copiedCount = clipboard.changeCount
         // The clipboard does not identify who wrote an unexpected value.
         guard copiedCount != changeCount,
               let text = clipboard.string(forType: .string),
-              let url = copiedWebLink(text, matching: prefix),
+              let url = preview.destination(from: text),
               clipboard.changeCount == copiedCount else { return .noLink(clipboardUnchanged: false) }
         return .url(url, clipboardChangeCount: copiedCount)
+    }
+
+    private static func cursorIsNear(_ location: CGPoint, _ point: CGPoint) -> Bool {
+        abs(location.x - point.x) <= 1 && abs(location.y - point.y) <= 1
+    }
+
+    private static func clickMenuItem(_ item: AXUIElement, pid: pid_t) -> (restorePosition: CGPoint, menuPosition: CGPoint)? {
+        guard let position = attribute(kAXPositionAttribute, of: item),
+              let dimensions = attribute(kAXSizeAttribute, of: item),
+              CFGetTypeID(position) == AXValueGetTypeID(),
+              CFGetTypeID(dimensions) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(dimensions as! AXValue, .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
+        let point = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+
+        var hit = element(at: point)
+        for _ in 0..<5 {
+            guard let node = hit else { return nil }
+            if CFEqual(node, item) {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      let pointerBeforeClick = CGEvent(source: nil)?.location,
+                      let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+                      let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return nil }
+                for event in [down, up] {
+                    event.flags = []
+                    event.setIntegerValueField(.mouseEventClickState, value: 1)
+                }
+                down.post(tap: .cghidEventTap)
+                Thread.sleep(forTimeInterval: 0.05)
+                var restorePosition = pointerBeforeClick
+                if let current = CGEvent(source: nil)?.location, !cursorIsNear(current, point) {
+                    restorePosition = current
+                }
+                up.post(tap: .cghidEventTap)
+                return (restorePosition, point)
+            }
+            hit = elementAttribute(kAXParentAttribute, of: node)
+        }
+        return nil
     }
 
     private func updateShortcutTitle() {
