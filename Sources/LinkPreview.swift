@@ -12,8 +12,7 @@ func fileLink(fromCustomContent data: Data) -> String? {
 }
 
 func standaloneLink(_ text: String) -> String? {
-    let lowercaseText = text.lowercased()
-    guard lowercaseText.hasPrefix("https://") || lowercaseText.hasPrefix("http://") else { return nil }
+    guard webLinkAddress(text) != nil else { return nil }
     guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
     let range = NSRange(location: 0, length: text.utf16.count)
     // shortcut: only whole HTTP(S) URL text elements, use text markers if editors combine URLs with prose.

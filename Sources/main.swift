@@ -178,8 +178,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private var shortcutButton: ShortcutRecorder?
     private var loginButton: NSButton?
     private var loginStatus: NSTextField?
-    private var shortcutItem: NSMenuItem?
-    private var soundMenu: NSPopUpButton?
+    private let shortcutItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var soundName: String { UserDefaults.standard.string(forKey: "sound") ?? "Frog" }
     private var modifiers: CGEventFlags {
         guard UserDefaults.standard.object(forKey: "modifiers") != nil else { return defaultModifiers }
@@ -190,8 +189,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.image = NSImage(systemSymbolName: "link", accessibilityDescription: "LiftLink")
         let menu = NSMenu()
-        shortcutItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        menu.addItem(shortcutItem!)
+        menu.addItem(shortcutItem)
         updateShortcutTitle()
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(withTitle: "Open Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "").target = self
@@ -273,7 +271,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func copyLink(at point: CGPoint, chainID clickChainID: Int) {
+    private func copyLink(at point: CGPoint, chainID: Int) {
         linkQueue.async { [weak self] in
             var target = Self.linkTarget(at: point)
             for _ in 0..<3 where target == nil {
@@ -291,39 +289,41 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             }
             // Publish this click before the next menu action reads the clipboard.
             DispatchQueue.main.sync {
-                guard let self else { return }
-                let clipboard = NSPasteboard.general
-                if case .url(let url, let changeCount) = result,
-                   changeCount == nil || changeCount == clipboard.changeCount {
-                    if self.copiedChainID != clickChainID {
-                        self.copiedChainID = clickChainID
-                        self.copiedLinks = []
-                    }
-                    self.copiedLinks.append(url)
-                    let writtenChangeCount = clipboard.clearContents()
-                    let written = clipboard.setString(self.copiedLinks.joined(separator: "\n"), forType: .string)
-                    self.copiedClipboardChangeCount = written ? writtenChangeCount : nil
-                    let count = self.copiedLinks.count
-                    let message = count == 1 ? "Link copied" : "\(count) links copied"
-                    self.show(message)
-                    self.showCopiedLinks(chainID: clickChainID)
-                    self.playSound()
-                } else {
-                    self.show("No link found")
-                    if self.copiedClipboardChangeCount == clipboard.changeCount {
-                        self.showCopiedLinks(chainID: clickChainID, missed: true)
-                    } else {
-                        let detail: String
-                        if case .noLink(clipboardUnchanged: true) = result {
-                            detail = "Clipboard unchanged"
-                        } else {
-                            detail = "Clipboard may have changed"
-                        }
-                        self.showToast(copyCount: 0, previews: [detail], chainID: clickChainID)
-                    }
-                    NSSound.beep()
-                }
+                self?.finishCopy(result, chainID: chainID)
             }
+        }
+    }
+
+    private func finishCopy(_ result: LinkResult, chainID: Int) {
+        let clipboard = NSPasteboard.general
+        if case .url(let url, let changeCount) = result,
+           changeCount == nil || changeCount == clipboard.changeCount {
+            if copiedChainID != chainID {
+                copiedChainID = chainID
+                copiedLinks = []
+            }
+            copiedLinks.append(url)
+            let writtenChangeCount = clipboard.clearContents()
+            let written = clipboard.setString(copiedLinks.joined(separator: "\n"), forType: .string)
+            copiedClipboardChangeCount = written ? writtenChangeCount : nil
+            let count = copiedLinks.count
+            show(count == 1 ? "Link copied" : "\(count) links copied")
+            showCopiedLinks(chainID: chainID)
+            playSound()
+        } else {
+            show("No link found")
+            if copiedClipboardChangeCount == clipboard.changeCount {
+                showCopiedLinks(chainID: chainID, missed: true)
+            } else {
+                let detail: String
+                if case .noLink(clipboardUnchanged: true) = result {
+                    detail = "Clipboard unchanged"
+                } else {
+                    detail = "Clipboard may have changed"
+                }
+                showToast(copyCount: 0, previews: [detail], chainID: chainID)
+            }
+            NSSound.beep()
         }
     }
 
@@ -524,8 +524,9 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     }
 
     private func updateShortcutTitle() {
-        shortcutItem?.title = shortcutLabel(modifiers) + " + Click to copy"
-        shortcutButton?.title = shortcutLabel(modifiers)
+        let label = shortcutLabel(modifiers)
+        shortcutItem.title = label + " + Click to copy"
+        shortcutButton?.title = label
     }
 
     @objc private func openAccessibilitySettings() {
@@ -544,12 +545,14 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             stack.alignment = .leading
             stack.spacing = 12
             stack.translatesAutoresizingMaskIntoConstraints = false
-            window.contentView?.addSubview(stack)
+            let content = window.contentView!
+            content.addSubview(stack)
             NSLayoutConstraint.activate([
-                stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 20),
-                stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -20),
-                stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 20),
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
             ])
+
             stack.addArrangedSubview(NSTextField(labelWithString: "Hold these keys and click a link:"))
             let recorder = ShortcutRecorder(title: shortcutLabel(modifiers), target: nil, action: nil)
             recorder.onRecord = { [weak self] flags in
@@ -562,25 +565,25 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             shortcutButton = recorder
             stack.addArrangedSubview(recorder)
             stack.addArrangedSubview(NSTextField(wrappingLabelWithString: "Click the shortcut, then press your modifier keys. Press Escape to cancel."))
+
             stack.addArrangedSubview(NSTextField(labelWithString: "Copy sound:"))
-            let soundRow = NSStackView()
-            soundRow.orientation = .horizontal
-            soundRow.spacing = 12
             let sounds = NSPopUpButton()
             sounds.addItems(withTitles: soundOptions)
             sounds.selectItem(withTitle: soundName)
             sounds.target = self
-            sounds.action = #selector(changeSound)
-            soundMenu = sounds
-            soundRow.addArrangedSubview(sounds)
-            soundRow.addArrangedSubview(NSButton(title: "Preview", target: self, action: #selector(previewSound)))
+            sounds.action = #selector(changeSound(_:))
+            let preview = NSButton(title: "Preview", target: self, action: #selector(playSound))
+            let soundRow = NSStackView(views: [sounds, preview])
+            soundRow.spacing = 12
             stack.addArrangedSubview(soundRow)
+
             let login = NSButton(checkboxWithTitle: "Open at login", target: self, action: #selector(changeLogin))
             loginButton = login
             stack.addArrangedSubview(login)
             let status = NSTextField(wrappingLabelWithString: "")
             loginStatus = status
             stack.addArrangedSubview(status)
+
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
             let versionLabel = NSTextField(labelWithString: "Version \(version)")
             versionLabel.textColor = .secondaryLabelColor
@@ -593,16 +596,12 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func changeSound() {
-        guard let title = soundMenu?.selectedItem?.title else { return }
+    @objc private func changeSound(_ sender: NSPopUpButton) {
+        guard let title = sender.selectedItem?.title else { return }
         UserDefaults.standard.set(title, forKey: "sound")
     }
 
-    @objc private func previewSound() {
-        playSound()
-    }
-
-    private func playSound() {
+    @objc private func playSound() {
         if soundName != "None" { NSSound(named: soundName)?.play() }
     }
 
