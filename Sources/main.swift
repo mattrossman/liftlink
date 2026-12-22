@@ -18,54 +18,48 @@ private func shortcutLabel(_ flags: CGEventFlags) -> String {
 
 final class ShortcutRecorder: NSButton {
     var onRecord: ((CGEventFlags) -> Void)?
-    private var recording = false
-    private var recorded: CGEventFlags = []
+    private var recorded: CGEventFlags?
 
     override var acceptsFirstResponder: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        recording = true
         recorded = []
         title = "Press shortcut…"
         window?.makeFirstResponder(self)
     }
 
     override func resignFirstResponder() -> Bool {
-        if recording {
-            recording = false
-            onRecord?([])
-        }
+        if recorded != nil { finish([]) }
         return super.resignFirstResponder()
     }
 
     override func flagsChanged(with event: NSEvent) {
-        guard recording else { return }
+        guard let recorded else { return }
         let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)).intersection(modifierMask)
         if !flags.isEmpty {
-            recorded.formUnion(flags)
-            title = shortcutLabel(recorded)
+            let shortcut = recorded.union(flags)
+            self.recorded = shortcut
+            title = shortcutLabel(shortcut)
         } else if !recorded.isEmpty {
-            recording = false
-            onRecord?(recorded)
+            finish(recorded)
         }
     }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
-            recording = false
-            onRecord?([])
+            finish([])
         } else {
             NSSound.beep()
         }
     }
+
+    private func finish(_ flags: CGEventFlags) {
+        recorded = nil
+        onRecord?(flags)
+    }
 }
 
 final class LiftLink: NSObject, NSApplicationDelegate {
-    private enum LinkTarget {
-        case url(String)
-        case contextMenu(AXUIElement, TruncatedWebLink)
-    }
-
     private enum LinkResult {
         case url(String, clipboardChangeCount: Int? = nil)
         case noLink(clipboardUnchanged: Bool = true)
@@ -75,10 +69,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         var menu: AXUIElement?
     }
 
-    private struct CopyToast {
-        let panel: NSPanel
-        let model: ToastModel
-    }
+    private typealias CopyToast = (panel: NSPanel, model: ToastModel)
 
     private final class ToastModel: ObservableObject {
         @Published var content = ToastContent()
@@ -162,7 +153,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private static let toastSingleHeight: CGFloat = 62
     private static let toastOverflowHeight: CGFloat = 18
 
-    private var status: NSStatusItem!
+    private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var tap: CFMachPort?
     private var swallowedDown = false
     private let linkQueue = DispatchQueue(label: "LiftLink.link", qos: .userInitiated)
@@ -176,8 +167,8 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     private var toastChainID: Int?
     private var toastDismissal: DispatchWorkItem?
     private var shortcutButton: ShortcutRecorder?
-    private var loginButton: NSButton?
-    private var loginStatus: NSTextField?
+    private lazy var loginButton = NSButton(checkboxWithTitle: "Open at login", target: self, action: #selector(changeLogin))
+    private lazy var loginStatus = NSTextField(wrappingLabelWithString: "")
     private let shortcutItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var soundName: String { UserDefaults.standard.string(forKey: "sound") ?? "Frog" }
     private var modifiers: CGEventFlags {
@@ -186,7 +177,6 @@ final class LiftLink: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.image = NSImage(systemSymbolName: "link", accessibilityDescription: "LiftLink")
         let menu = NSMenu()
         menu.addItem(shortcutItem)
@@ -273,23 +263,15 @@ final class LiftLink: NSObject, NSApplicationDelegate {
 
     private func copyLink(at point: CGPoint, chainID: Int) {
         linkQueue.async { [weak self] in
-            var target = Self.linkTarget(at: point)
-            for _ in 0..<3 where target == nil {
+            // Only retry a missing target. A menu action may already have changed the clipboard.
+            var result = Self.findLink(at: point)
+            for _ in 0..<3 where result == nil {
                 Thread.sleep(forTimeInterval: 0.1)
-                target = Self.linkTarget(at: point)
-            }
-            let result: LinkResult
-            switch target {
-            case .url(let destination):
-                result = .url(destination)
-            case .contextMenu(let element, let preview):
-                result = Self.copyLinkFromContextMenu(of: element, matching: preview)
-            case nil:
-                result = .noLink()
+                result = Self.findLink(at: point)
             }
             // Publish this click before the next menu action reads the clipboard.
             DispatchQueue.main.sync {
-                self?.finishCopy(result, chainID: chainID)
+                self?.finishCopy(result ?? .noLink(), chainID: chainID)
             }
         }
     }
@@ -315,11 +297,9 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             if copiedClipboardChangeCount == clipboard.changeCount {
                 showCopiedLinks(chainID: chainID, missed: true)
             } else {
-                let detail: String
-                if case .noLink(clipboardUnchanged: true) = result {
-                    detail = "Clipboard unchanged"
-                } else {
-                    detail = "Clipboard may have changed"
+                let detail = switch result {
+                case .noLink(clipboardUnchanged: true): "Clipboard unchanged"
+                default: "Clipboard may have changed"
                 }
                 showToast(copyCount: 0, previews: [detail], chainID: chainID)
             }
@@ -327,11 +307,10 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func linkTarget(at point: CGPoint) -> LinkTarget? {
-        var current = element(at: point)
-        var menuTarget: LinkTarget?
-        for _ in 0..<5 {
-            guard let element = current else { break }
+    private static func findLink(at point: CGPoint) -> LinkResult? {
+        guard let hit = element(at: point) else { return nil }
+        var fallback: (AXUIElement, TruncatedWebLink)?
+        for element in ancestors(including: hit) {
             let role = attribute(kAXRoleAttribute, of: element) as? String
             if role == "AXLink",
                let url = attribute(kAXURLAttribute, of: element) as? URL,
@@ -346,14 +325,18 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             }
             if role == kAXStaticTextRole, let text = attribute(kAXValueAttribute, of: element) as? String {
                 if let preview = TruncatedWebLink(text) {
-                    if menuTarget == nil { menuTarget = .contextMenu(element, preview) }
+                    if fallback == nil { fallback = (element, preview) }
                 } else if let url = standaloneLink(text) {
                     return .url(url)
                 }
             }
-            current = elementAttribute(kAXParentAttribute, of: element)
         }
-        return menuTarget
+        guard let (element, preview) = fallback else { return nil }
+        return copyLinkFromContextMenu(of: element, matching: preview)
+    }
+
+    private static func ancestors(including element: AXUIElement) -> some Sequence<AXUIElement> {
+        sequence(first: element) { elementAttribute(kAXParentAttribute, of: $0) }.prefix(5)
     }
 
     private static func element(at point: CGPoint) -> AXUIElement? {
@@ -379,13 +362,8 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         guard AXUIElementGetPid(element, &pid) == .success else { return .noLink() }
         let app = AXUIElementCreateApplication(pid)
         func focusedMenu() -> AXUIElement? {
-            var current = elementAttribute(kAXFocusedUIElementAttribute, of: app)
-            for _ in 0..<5 {
-                guard let node = current else { break }
-                if (attribute(kAXRoleAttribute, of: node) as? String) == kAXMenuRole { return node }
-                current = elementAttribute(kAXParentAttribute, of: node)
-            }
-            return nil
+            guard let focus = elementAttribute(kAXFocusedUIElementAttribute, of: app) else { return nil }
+            return ancestors(including: focus).first { (attribute(kAXRoleAttribute, of: $0) as? String) == kAXMenuRole }
         }
 
         // Opening the menu while the original click is still down can race with its release.
@@ -402,13 +380,11 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         }, &observer)
         let runLoop = CFRunLoopGetCurrent()
         let menuOpened = kAXMenuOpenedNotification as CFString
-        let source: CFRunLoopSource?
+        var source: CFRunLoopSource?
         if let observer,
            AXObserverAddNotification(observer, app, menuOpened, Unmanaged.passUnretained(opening).toOpaque()) == .success {
             source = AXObserverGetRunLoopSource(observer)
             CFRunLoopAddSource(runLoop, source, .defaultMode)
-        } else {
-            source = nil
         }
         defer {
             if let source, let observer {
@@ -497,30 +473,24 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         let point = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
         guard point.x.isFinite, point.y.isFinite else { return nil }
 
-        var hit = element(at: point)
-        for _ in 0..<5 {
-            guard let node = hit else { return nil }
-            if CFEqual(node, item) {
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                      let pointerBeforeClick = CGEvent(source: nil)?.location,
-                      let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
-                      let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return nil }
-                for event in [down, up] {
-                    event.flags = []
-                    event.setIntegerValueField(.mouseEventClickState, value: 1)
-                }
-                down.post(tap: .cghidEventTap)
-                Thread.sleep(forTimeInterval: 0.05)
-                var restorePosition = pointerBeforeClick
-                if let current = CGEvent(source: nil)?.location, !cursorIsNear(current, point) {
-                    restorePosition = current
-                }
-                up.post(tap: .cghidEventTap)
-                return (restorePosition, point)
-            }
-            hit = elementAttribute(kAXParentAttribute, of: node)
+        guard let hit = element(at: point),
+              ancestors(including: hit).contains(where: { CFEqual($0, item) }) else { return nil }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let pointerBeforeClick = CGEvent(source: nil)?.location,
+              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return nil }
+        for event in [down, up] {
+            event.flags = []
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
         }
-        return nil
+        down.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.05)
+        var restorePosition = pointerBeforeClick
+        if let current = CGEvent(source: nil)?.location, !cursorIsNear(current, point) {
+            restorePosition = current
+        }
+        up.post(tap: .cghidEventTap)
+        return (restorePosition, point)
     }
 
     private func updateShortcutTitle() {
@@ -577,12 +547,8 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             soundRow.spacing = 12
             stack.addArrangedSubview(soundRow)
 
-            let login = NSButton(checkboxWithTitle: "Open at login", target: self, action: #selector(changeLogin))
-            loginButton = login
-            stack.addArrangedSubview(login)
-            let status = NSTextField(wrappingLabelWithString: "")
-            loginStatus = status
-            stack.addArrangedSubview(status)
+            stack.addArrangedSubview(loginButton)
+            stack.addArrangedSubview(loginStatus)
 
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
             let versionLabel = NSTextField(labelWithString: "Version \(version)")
@@ -607,13 +573,13 @@ final class LiftLink: NSObject, NSApplicationDelegate {
 
     private func refreshLoginStatus() {
         let state = SMAppService.mainApp.status
-        loginButton?.state = (state == .enabled || state == .requiresApproval) ? .on : .off
-        loginStatus?.stringValue = state == .requiresApproval ? "Allow LiftLink in System Settings > General > Login Items." : ""
+        loginButton.state = (state == .enabled || state == .requiresApproval) ? .on : .off
+        loginStatus.stringValue = state == .requiresApproval ? "Allow LiftLink in System Settings > General > Login Items." : ""
     }
 
     @objc private func changeLogin() {
         do {
-            if loginButton?.state == .on {
+            if loginButton.state == .on {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
@@ -621,7 +587,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             refreshLoginStatus()
         } catch {
             refreshLoginStatus()
-            loginStatus?.stringValue = "Could not update login item: \(error.localizedDescription)"
+            loginStatus.stringValue = "Could not update login item: \(error.localizedDescription)"
         }
     }
 
@@ -636,11 +602,12 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         toastDismissal?.cancel()
         toastDismissal = nil
 
-        if missed, let toast, toast.panel.screen == screen,
-           toast.model.content.count == copyCount {
+        defer {
             toastChainID = chainID
-            toast.model.content.missed = true
             if chainID != self.chainID { scheduleToastDismissal() }
+        }
+        if missed, let toast, toast.panel.screen == screen, toast.model.content.count == copyCount {
+            toast.model.content.missed = true
             return
         }
 
@@ -654,11 +621,9 @@ final class LiftLink: NSObject, NSApplicationDelegate {
         let availableHeight = bounds.height - 48 - Self.toastSingleHeight - Self.toastOverflowHeight
         let visibleLimit = max(1, min(Self.toastMaximumRows, 1 + Int(availableHeight / Self.toastRowHeight)))
         let visibleCount = min(visibleLimit, previews.count)
-        let overflow = max(0, copyCount - visibleCount)
-        let overflowHeight = overflow > 0 ? Self.toastOverflowHeight : 0
+        let overflowHeight = copyCount > visibleCount ? Self.toastOverflowHeight : 0
 
         self.toast = toast
-        toastChainID = chainID
         let rows = previews.prefix(visibleCount).enumerated().map { (copyCount - $0.offset, $0.element) }
         withAnimation(advancesChain ? .easeOut(duration: 0.2) : nil) {
             toast.model.content = ToastContent(count: copyCount, rows: rows, missed: missed)
@@ -687,13 +652,11 @@ final class LiftLink: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        if chainID != self.chainID { scheduleToastDismissal() }
     }
 
     private func makeToast() -> CopyToast {
-        let width = Self.toastWidth
-        let height = Self.toastSingleHeight
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let size = NSSize(width: Self.toastWidth, height: Self.toastSingleHeight)
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -723,7 +686,7 @@ final class LiftLink: NSObject, NSApplicationDelegate {
             panel.contentView = background
             background.addSubview(view)
         }
-        return CopyToast(panel: panel, model: model)
+        return (panel, model)
     }
 
     private func scheduleToastDismissal() {
